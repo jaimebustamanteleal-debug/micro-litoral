@@ -2,6 +2,14 @@ import { STOPS_IDA, STOPS_VUELTA } from './stops.js';
 import { calculateDistanceKm } from './gps.js';
 
 const ANCHOR_SEGMENT_MINUTES = 80; // 1:20:00 exactos entre Aguas Marinas y Paradero 9
+let smoothedEtaCache = {
+  tripKey: null,
+  lastMinutes: null
+};
+
+export function resetEtaSmoothing() {
+  smoothedEtaCache = { tripKey: null, lastMinutes: null };
+}
 
 function computeRouteArcKm(stopsList, fromIdx, toIdx) {
   const start = Math.min(fromIdx, toIdx);
@@ -41,7 +49,6 @@ export function getBaseDurationMinutes(startStop, endStop, direction = 'IDA') {
     const segmentKm = computeRouteArcKm(list, startIdx, endIdx);
     const { idxAguas, idxParadero9 } = findAnchorIndices(list);
 
-    // Calibrar usando el tramo real Aguas Marinas <-> Paradero 9 = 80 min
     if (idxAguas !== -1 && idxParadero9 !== -1 && idxAguas !== idxParadero9) {
       const anchorKm = computeRouteArcKm(list, idxAguas, idxParadero9);
       if (anchorKm > 0) {
@@ -50,7 +57,6 @@ export function getBaseDurationMinutes(startStop, endStop, direction = 'IDA') {
       }
     }
 
-    // Respaldo proporcional si no se encontraran las paradas ancla
     const totalRouteKm = computeRouteArcKm(list, 0, list.length - 1);
     if (totalRouteKm > 0) {
       return Math.max(1, Math.round((segmentKm / totalRouteKm) * 115));
@@ -71,10 +77,18 @@ export function calculateEta(startStop, endStop, direction = 'IDA', liveContext 
     };
   }
 
+  const tripKey = `${liveContext.tripStartTime.getTime()}_${endStop ? endStop.id : ''}`;
+  if (smoothedEtaCache.tripKey !== tripKey) {
+    smoothedEtaCache = { tripKey, lastMinutes: baseRemainingMins };
+  }
+
   const elapsedMins = (Date.now() - liveContext.tripStartTime.getTime()) / 60000;
   const scheduledElapsedMins = getBaseDurationMinutes(liveContext.originStop, startStop, direction);
+  const totalPlannedMins = Math.max(1, getBaseDurationMinutes(liveContext.originStop, endStop, direction));
 
-  if (elapsedMins < 1.5 || scheduledElapsedMins < 1) {
+  // Primeros minutos o sin avance significativo de paradas: mantener ETA base estable
+  if (elapsedMins < 3 || scheduledElapsedMins < 2) {
+    smoothedEtaCache.lastMinutes = baseRemainingMins;
     return {
       minutes: baseRemainingMins,
       status: 'ontime',
@@ -82,19 +96,31 @@ export function calculateEta(startStop, endStop, direction = 'IDA', liveContext 
     };
   }
 
-  const paceRatio = Math.min(1.65, Math.max(0.65, elapsedMins / scheduledElapsedMins));
-  const dynamicRemainingMins = Math.max(1, Math.round(baseRemainingMins * paceRatio));
+  // Relación de ritmo acotada (entre 15% más rápido y 25% más lento)
+  const rawPaceRatio = elapsedMins / scheduledElapsedMins;
+  const clampedPaceRatio = Math.min(1.25, Math.max(0.85, rawPaceRatio));
 
-  const totalPlannedMins = getBaseDurationMinutes(liveContext.originStop, endStop, direction);
-  const projectedTotalMins = elapsedMins + dynamicRemainingMins;
+  // Amortiguación según porcentaje del recorrido ya completado (evita saltos al inicio)
+  const progressFraction = Math.min(0.85, Math.max(0.15, scheduledElapsedMins / totalPlannedMins));
+  const dampedPaceRatio = 1 + (clampedPaceRatio - 1) * progressFraction;
+
+  const targetRemainingMins = Math.max(1, baseRemainingMins * dampedPaceRatio);
+
+  // Suavizado exponencial (EMA) para evitar saltos bruscos segundo a segundo
+  const prevMins = smoothedEtaCache.lastMinutes !== null ? smoothedEtaCache.lastMinutes : targetRemainingMins;
+  const smoothedMins = prevMins * 0.88 + targetRemainingMins * 0.12;
+  smoothedEtaCache.lastMinutes = smoothedMins;
+
+  const finalRemainingMins = Math.max(1, Math.round(smoothedMins));
+  const projectedTotalMins = elapsedMins + finalRemainingMins;
   const deltaMinutes = Math.round(projectedTotalMins - totalPlannedMins);
 
   let status = 'ontime';
-  if (deltaMinutes <= -2) status = 'early';
-  else if (deltaMinutes >= 3) status = 'delayed';
+  if (deltaMinutes <= -3) status = 'early';
+  else if (deltaMinutes >= 4) status = 'delayed';
 
   return {
-    minutes: dynamicRemainingMins,
+    minutes: finalRemainingMins,
     status,
     deltaMinutes
   };
