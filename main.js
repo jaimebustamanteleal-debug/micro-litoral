@@ -1,5 +1,5 @@
 import { STOPS_IDA, STOPS_VUELTA } from './stops.js';
-import { calculateEta } from './eta.js';
+import { calculateEta, resetEtaSmoothing } from './eta.js';
 import { playAlertBeep, triggerSystemNotification } from './notifications.js';
 import {
   requestWakeLock,
@@ -254,6 +254,7 @@ document.addEventListener("DOMContentLoaded", () => {
     if (!document.hidden && state.isTripActive) {
       requestWakeLock();
       syncGpsPositionToClosestStop();
+      initGPS();
     }
   });
 });
@@ -470,6 +471,7 @@ function initUI() {
     state.alert2StopsTriggered = false;
     state.alert1StopTriggered = false;
     state.alertArrivedTriggered = false;
+    resetEtaSmoothing();
     saveActiveStateToStorage();
     updateClockAndETA();
     buildStaticStreetRoute();
@@ -608,10 +610,9 @@ function updateBusMarkerSignalVisual() {
 async function buildStaticStreetRoute() {
   if (!fullMap || !stopsLayerGroup) return;
 
-  const startIdx = Math.max(0, ROUTE_STOPS.findIndex(s => s.id === state.startStopId));
   const endIdx = ROUTE_STOPS.findIndex(s => s.id === state.endStopId);
-  const finalIdx = endIdx >= startIdx ? endIdx : ROUTE_STOPS.length - 1;
-  const tripStops = ROUTE_STOPS.slice(Math.min(startIdx, state.currentBaseIndex), finalIdx + 1);
+  const finalIdx = endIdx >= state.currentBaseIndex ? endIdx : ROUTE_STOPS.length - 1;
+  const tripStops = ROUTE_STOPS.slice(state.currentBaseIndex, finalIdx + 1);
 
   if (tripStops.length < 2) return;
 
@@ -953,6 +954,37 @@ function enterActiveTripMode() {
   updateClockAndETA();
 }
 
+// Determina de forma robusta el índice actual en la ruta (incluso después de minimizar varios minutos)
+function resolveProgressiveStopIndex(lat, lng, baseIdx) {
+  let closestIdx = baseIdx;
+  let minDistanceKm = Infinity;
+
+  for (let i = baseIdx; i < ROUTE_STOPS.length; i++) {
+    const d = calculateDistanceKm(lat, lng, ROUTE_STOPS[i].lat, ROUTE_STOPS[i].lng);
+    if (d < minDistanceKm) {
+      minDistanceKm = d;
+      closestIdx = i;
+    }
+  }
+
+  // Si la parada más cercana está más adelante que baseIdx, verificar si ya pasamos closestIdx hacia closestIdx + 1
+  let resolvedIdx = closestIdx;
+  if (resolvedIdx < ROUTE_STOPS.length - 1) {
+    const currStop = ROUTE_STOPS[resolvedIdx];
+    const nextStop = ROUTE_STOPS[resolvedIdx + 1];
+    const distToCurrM = calculateDistanceKm(lat, lng, currStop.lat, currStop.lng) * 1000;
+    const distToNextM = calculateDistanceKm(lat, lng, nextStop.lat, nextStop.lng) * 1000;
+    const distBetweenStopsM = calculateDistanceKm(currStop.lat, currStop.lng, nextStop.lat, nextStop.lng) * 1000;
+
+    // Si ya estamos fuera del radio de la parada (65m) y avanzamos hacia la siguiente (más cerca de nextStop que del punto medio)
+    if (distToCurrM > 65 && distToNextM < distBetweenStopsM * 0.85) {
+      resolvedIdx = resolvedIdx + 1;
+    }
+  }
+
+  return resolvedIdx;
+}
+
 function syncGpsPositionToClosestStop() {
   if (!navigator.geolocation) return;
   navigator.geolocation.getCurrentPosition((pos) => {
@@ -962,17 +994,16 @@ function syncGpsPositionToClosestStop() {
     state.isGpsLive = true;
     updateBusMarkerSignalVisual();
 
-    let closestIdx = 0;
-    let minDistance = Infinity;
-    for (let i = 0; i < ROUTE_STOPS.length; i++) {
-      const d = calculateDistanceKm(state.lastLat, state.lastLng, ROUTE_STOPS[i].lat, ROUTE_STOPS[i].lng);
-      if (d < minDistance) { minDistance = d; closestIdx = i; }
-    }
-    state.currentBaseIndex = closestIdx;
-    state.atStop = Math.round(minDistance * 1000) <= 50;
+    const newIdx = resolveProgressiveStopIndex(state.lastLat, state.lastLng, state.currentBaseIndex);
+    const stopObj = ROUTE_STOPS[newIdx];
+    const distM = stopObj ? Math.round(calculateDistanceKm(state.lastLat, state.lastLng, stopObj.lat, stopObj.lng) * 1000) : 999;
+
+    state.currentBaseIndex = newIdx;
+    state.atStop = distM <= 55;
+
     saveActiveStateToStorage();
     populateActiveChangeEndDropdown();
-    renderStopMarkersOnMap();
+    buildStaticStreetRoute();
     focusMapOnBusAndNextStop();
     updateClockAndETA();
   }, () => {
@@ -1079,6 +1110,7 @@ function initPassiveGPS() {
 }
 
 function startTrip() {
+  resetEtaSmoothing();
   state.isTripActive = true;
   state.autoFollowMap = true;
   state.tripStartTime = new Date();
@@ -1095,7 +1127,13 @@ function startTrip() {
   const baseIndex = ROUTE_STOPS.findIndex(s => s.id === state.startStopId);
   state.currentBaseIndex = baseIndex !== -1 ? baseIndex : 0;
   state.originStopObj = ROUTE_STOPS[state.currentBaseIndex];
-  state.atStop = true;
+
+  if (state.lastLat && state.lastLng && state.originStopObj) {
+    const startDistM = Math.round(calculateDistanceKm(state.lastLat, state.lastLng, state.originStopObj.lat, state.originStopObj.lng) * 1000);
+    state.atStop = startDistM <= 55;
+  } else {
+    state.atStop = true;
+  }
 
   saveActiveStateToStorage();
   enterActiveTripMode();
@@ -1121,7 +1159,20 @@ function initGPS() {
         document.getElementById("gpsAvgSpeed").innerText = `${formatSpeed(state.avgSpeedKmh)}`;
       }
 
-      const snapped = snapPointToPolyline(state.lastLat, state.lastLng, staticStreetCoords, 140);
+      // 1) Sincronización progresiva sin bloqueo (si estuviste minimizado o pasaste sin detenerte)
+      const progressiveIdx = resolveProgressiveStopIndex(state.lastLat, state.lastLng, state.currentBaseIndex);
+      let stopIndexChanged = false;
+      if (progressiveIdx > state.currentBaseIndex) {
+        state.currentBaseIndex = progressiveIdx;
+        state.atStop = false;
+        stopIndexChanged = true;
+        saveActiveStateToStorage();
+        populateActiveChangeEndDropdown();
+        buildStaticStreetRoute();
+      }
+
+      // 2) Snap-to-route sobre la polilínea vigente y recorte detrás del pin
+      const snapped = snapPointToPolyline(state.lastLat, state.lastLng, staticStreetCoords, 150);
       state.snappedLat = snapped.lat;
       state.snappedLng = snapped.lng;
 
@@ -1134,25 +1185,11 @@ function initGPS() {
         routePolyline.setLatLngs(remainingPoly);
       }
 
-      let closestIdx = state.currentBaseIndex;
-      let minDistance = Infinity;
-      for (let i = state.currentBaseIndex; i < ROUTE_STOPS.length; i++) {
-        const d = calculateDistanceKm(state.lastLat, state.lastLng, ROUTE_STOPS[i].lat, ROUTE_STOPS[i].lng);
-        if (d < minDistance) { minDistance = d; closestIdx = i; }
-      }
-      if (Math.round(minDistance * 1000) > 350 && closestIdx > state.currentBaseIndex) {
-        state.currentBaseIndex = closestIdx;
-        state.atStop = false;
-        saveActiveStateToStorage();
-        populateActiveChangeEndDropdown();
-        renderStopMarkersOnMap();
-      }
-
       let targetStop = ROUTE_STOPS[state.currentBaseIndex];
       if (!targetStop) return;
       let distToTarget = Math.round(calculateDistanceKm(state.lastLat, state.lastLng, targetStop.lat, targetStop.lng) * 1000);
 
-      let stopIndexChanged = false;
+      // 3) Geocerca puntual de parada: muestra PARADA ACTUAL al entrar (<=55m) y avanza al salir (>75m)
       if (state.atStop) {
         if (distToTarget > 75) {
           state.atStop = false;
@@ -1161,11 +1198,11 @@ function initGPS() {
             stopIndexChanged = true;
             saveActiveStateToStorage();
             populateActiveChangeEndDropdown();
-            renderStopMarkersOnMap();
+            buildStaticStreetRoute();
           }
         }
       } else {
-        if (distToTarget <= 50) {
+        if (distToTarget <= 55) {
           state.atStop = true;
         }
       }
@@ -1289,6 +1326,7 @@ function updateClockAndETA() {
 function cancelTrip() {
   if (state.watchPositionId) navigator.geolocation.clearWatch(state.watchPositionId);
   releaseWakeLock();
+  resetEtaSmoothing();
   state.isTripActive = false;
   saveActiveStateToStorage();
   exitActiveTripMode();
@@ -1305,6 +1343,7 @@ function finishTrip() {
 
   if (state.watchPositionId) navigator.geolocation.clearWatch(state.watchPositionId);
   releaseWakeLock();
+  resetEtaSmoothing();
   state.isTripActive = false;
   saveActiveStateToStorage();
   exitActiveTripMode();
