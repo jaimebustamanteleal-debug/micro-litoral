@@ -14,8 +14,10 @@ import {
 if ('serviceWorker' in navigator) {
   window.addEventListener('load', () => {
     navigator.serviceWorker.register('./sw.js').then((reg) => {
+      reg.update().catch(() => {});
       reg.addEventListener('updatefound', () => {
         const newWorker = reg.installing;
+        if (!newWorker) return;
         newWorker.addEventListener('statechange', () => {
           if (newWorker.state === 'installed' && navigator.serviceWorker.controller) {
             window.location.reload();
@@ -194,15 +196,30 @@ const I18N = {
   }
 };
 
-let ROUTE_STOPS = STOPS_IDA;
+function safeJsonParse(key, fallback) {
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return fallback;
+    const parsed = JSON.parse(raw);
+    return Array.isArray(fallback) && !Array.isArray(parsed) ? fallback : parsed;
+  } catch (e) {
+    localStorage.removeItem(key);
+    return fallback;
+  }
+}
+
+const VALID_IDA = Array.isArray(STOPS_IDA) && STOPS_IDA.length > 0 ? STOPS_IDA : [];
+const VALID_VUELTA = Array.isArray(STOPS_VUELTA) && STOPS_VUELTA.length > 0 ? STOPS_VUELTA : VALID_IDA;
+
+let ROUTE_STOPS = VALID_IDA;
 let state = {
   userName: localStorage.getItem("userName") || "Pasajero",
   theme: localStorage.getItem("appTheme") || "auto",
   speedUnit: localStorage.getItem("speedUnit") || "kmh",
   lang: localStorage.getItem("appLang") || "es",
   direction: "IDA",
-  startStopId: STOPS_IDA[0].id,
-  endStopId: STOPS_IDA[STOPS_IDA.length - 1].id,
+  startStopId: VALID_IDA[0] ? VALID_IDA[0].id : "",
+  endStopId: VALID_IDA[VALID_IDA.length - 1] ? VALID_IDA[VALID_IDA.length - 1].id : "",
   originStopObj: null,
   isTripActive: false,
   currentBaseIndex: 0,
@@ -224,9 +241,9 @@ let state = {
   alert2StopsTriggered: false,
   alert1StopTriggered: false,
   alertArrivedTriggered: false,
-  favorites: JSON.parse(localStorage.getItem("favorites") || "[]"),
-  recentDestinations: JSON.parse(localStorage.getItem("recentDestinations") || "[]"),
-  tripHistory: JSON.parse(localStorage.getItem("tripHistory") || "[]")
+  favorites: safeJsonParse("favorites", []),
+  recentDestinations: safeJsonParse("recentDestinations", []),
+  tripHistory: safeJsonParse("tripHistory", [])
 };
 
 let fullMap = null;
@@ -239,16 +256,16 @@ let pedestrianPersonMarker = null;
 let pedestrianStopMarker = null;
 
 document.addEventListener("DOMContentLoaded", () => {
-  checkAutoTheme();
-  applyLanguage(state.lang);
-  initNavigation();
-  initUI();
-  checkPermissionsStatus();
-  checkUrlShortcuts();
-  restoreSessionIfExists();
-  renderFavorites();
-  renderRecentDestinations();
-  renderTripHistory();
+  try { checkAutoTheme(); } catch (e) {}
+  try { initNavigation(); } catch (e) {}
+  try { initUI(); } catch (e) {}
+  try { applyLanguage(state.lang); } catch (e) {}
+  try { checkPermissionsStatus(); } catch (e) {}
+  try { checkUrlShortcuts(); } catch (e) {}
+  try { renderFavorites(); } catch (e) {}
+  try { renderRecentDestinations(); } catch (e) {}
+  try { renderTripHistory(); } catch (e) {}
+  restoreSessionSafely();
 
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden && state.isTripActive) {
@@ -264,8 +281,8 @@ function t(key) {
 }
 
 function applyLanguage(lang) {
-  state.lang = lang;
-  localStorage.setItem("appLang", lang);
+  state.lang = I18N[lang] ? lang : "es";
+  localStorage.setItem("appLang", state.lang);
   document.querySelectorAll("[data-i18n]").forEach(el => {
     const key = el.dataset.i18n;
     if (t(key)) el.innerText = t(key);
@@ -295,22 +312,24 @@ function updateUnitLabels() {
   if (lblCurr) lblCurr.innerText = isMph ? "mph Act." : "km/h Act.";
   if (lblAvg) lblAvg.innerText = isMph ? "mph Prom." : "km/h Prom.";
 
-  document.getElementById("gpsCurrentSpeed").innerText = formatSpeed(state.currentSpeedKmh);
-  document.getElementById("gpsAvgSpeed").innerText = formatSpeed(state.avgSpeedKmh);
+  const elCurr = document.getElementById("gpsCurrentSpeed");
+  const elAvg = document.getElementById("gpsAvgSpeed");
+  if (elCurr) elCurr.innerText = formatSpeed(state.currentSpeedKmh);
+  if (elAvg) elAvg.innerText = formatSpeed(state.avgSpeedKmh);
 }
 
 function formatSpeed(kmh) {
-  if (state.speedUnit === "mph") return Math.round(kmh * 0.621371);
-  return Math.round(kmh);
+  if (state.speedUnit === "mph") return Math.round((kmh || 0) * 0.621371);
+  return Math.round(kmh || 0);
 }
 
 function formatDistanceValue(km) {
-  if (state.speedUnit === "mph") return (km * 0.621371).toFixed(1);
-  return km.toFixed(1);
+  if (state.speedUnit === "mph") return ((km || 0) * 0.621371).toFixed(1);
+  return (km || 0).toFixed(1);
 }
 
 function formatDurationHMS(ms) {
-  const totalSec = Math.max(1, Math.floor(ms / 1000));
+  const totalSec = Math.max(1, Math.floor((ms || 0) / 1000));
   const hrs = Math.floor(totalSec / 3600);
   const mins = Math.floor((totalSec % 3600) / 60);
   const secs = totalSec % 60;
@@ -329,7 +348,8 @@ function initNavigation() {
 function switchTab(tabId) {
   const tabs = ["tabInicio", "tabMisViajes", "tabFavoritos", "tabConfig"];
   tabs.forEach(id => {
-    document.getElementById(id).classList.toggle("hidden", id !== tabId);
+    const el = document.getElementById(id);
+    if (el) el.classList.toggle("hidden", id !== tabId);
   });
   document.querySelectorAll(".nav-item").forEach(btn => {
     btn.classList.toggle("active", btn.dataset.tab === tabId);
@@ -365,14 +385,16 @@ function checkUrlShortcuts() {
   const dirParam = urlParams.get('dir');
   if (dirParam && (dirParam === 'IDA' || dirParam === 'VUELTA')) {
     state.direction = dirParam;
-    document.getElementById("selectDirection").value = dirParam;
-    ROUTE_STOPS = dirParam === 'IDA' ? STOPS_IDA : STOPS_VUELTA;
+    const dirEl = document.getElementById("selectDirection");
+    if (dirEl) dirEl.value = dirParam;
+    ROUTE_STOPS = dirParam === 'IDA' ? VALID_IDA : VALID_VUELTA;
     populateStopsDropdowns();
   }
 }
 
 function checkPermissionsStatus() {
   const banner = document.getElementById("permissionBanner");
+  if (!banner) return;
   if ("Notification" in window && Notification.permission === "granted") {
     banner.classList.add("hidden");
   } else {
@@ -382,7 +404,7 @@ function checkPermissionsStatus() {
 
 async function requestSystemPermissions() {
   if ("Notification" in window && Notification.permission !== "granted") {
-    await Notification.requestPermission();
+    try { await Notification.requestPermission(); } catch (e) {}
   }
   if ("serviceWorker" in navigator && "PushManager" in window) {
     try {
@@ -395,78 +417,92 @@ async function requestSystemPermissions() {
 
 function expandSheetAndRecenter() {
   state.autoFollowMap = true;
-  document.getElementById("btnRecenterMap").classList.add("hidden-animated");
-  document.getElementById("tripBottomSheet").classList.remove("minimized");
+  const btnRec = document.getElementById("btnRecenterMap");
+  const sheet = document.getElementById("tripBottomSheet");
+  if (btnRec) btnRec.classList.add("hidden-animated");
+  if (sheet) sheet.classList.remove("minimized");
   focusMapOnBusAndNextStop();
 }
 
 function minimizeSheetOnMapExplore() {
   state.autoFollowMap = false;
-  document.getElementById("btnRecenterMap").classList.remove("hidden-animated");
-  document.getElementById("tripBottomSheet").classList.add("minimized");
+  const btnRec = document.getElementById("btnRecenterMap");
+  const sheet = document.getElementById("tripBottomSheet");
+  if (btnRec) btnRec.classList.remove("hidden-animated");
+  if (sheet) sheet.classList.add("minimized");
 }
 
 function initUI() {
-  document.getElementById("btnThemeToggle").addEventListener("click", () => {
+  document.getElementById("btnThemeToggle")?.addEventListener("click", () => {
     applyTheme(document.body.classList.contains("dark-mode") ? "light" : "dark");
   });
 
-  document.getElementById("selectSpeedUnit").value = state.speedUnit;
-  document.getElementById("selectSpeedUnit").addEventListener("change", (e) => {
-    state.speedUnit = e.target.value;
-    localStorage.setItem("speedUnit", state.speedUnit);
-    updateUnitLabels();
-    updateSetupSummary();
-    updateClockAndETA();
-  });
+  const speedSel = document.getElementById("selectSpeedUnit");
+  if (speedSel) {
+    speedSel.value = state.speedUnit;
+    speedSel.addEventListener("change", (e) => {
+      state.speedUnit = e.target.value;
+      localStorage.setItem("speedUnit", state.speedUnit);
+      updateUnitLabels();
+      updateSetupSummary();
+      updateClockAndETA();
+    });
+  }
 
-  document.getElementById("selectLanguage").value = state.lang;
-  document.getElementById("selectLanguage").addEventListener("change", (e) => {
-    applyLanguage(e.target.value);
-  });
+  const langSel = document.getElementById("selectLanguage");
+  if (langSel) {
+    langSel.value = state.lang;
+    langSel.addEventListener("change", (e) => {
+      applyLanguage(e.target.value);
+    });
+  }
 
-  document.getElementById("btnGrantPermissions").addEventListener("click", requestSystemPermissions);
+  document.getElementById("btnGrantPermissions")?.addEventListener("click", requestSystemPermissions);
 
-  document.getElementById("inputName").value = state.userName;
-  document.getElementById("inputName").addEventListener("input", (e) => {
-    state.userName = e.target.value.trim() || "Pasajero";
-    localStorage.setItem("userName", state.userName);
-    updateHeaderGreeting(null);
-  });
+  const nameInput = document.getElementById("inputName");
+  if (nameInput) {
+    nameInput.value = state.userName;
+    nameInput.addEventListener("input", (e) => {
+      state.userName = e.target.value.trim() || "Pasajero";
+      localStorage.setItem("userName", state.userName);
+      updateHeaderGreeting(null);
+    });
+  }
 
-  document.getElementById("selectDirection").addEventListener("change", (e) => {
+  document.getElementById("selectDirection")?.addEventListener("change", (e) => {
     state.direction = e.target.value;
-    ROUTE_STOPS = state.direction === "IDA" ? STOPS_IDA : STOPS_VUELTA;
+    ROUTE_STOPS = state.direction === "IDA" ? VALID_IDA : VALID_VUELTA;
     state.userTouchedStartStop = false;
     populateStopsDropdowns();
     updateDepartureSchedule();
     updateSetupSummary();
   });
 
-  document.getElementById("btnSwapDirection").addEventListener("click", () => {
+  document.getElementById("btnSwapDirection")?.addEventListener("click", () => {
     const newDir = state.direction === "IDA" ? "VUELTA" : "IDA";
     state.direction = newDir;
-    document.getElementById("selectDirection").value = newDir;
-    ROUTE_STOPS = newDir === "IDA" ? STOPS_IDA : STOPS_VUELTA;
+    const dirSel = document.getElementById("selectDirection");
+    if (dirSel) dirSel.value = newDir;
+    ROUTE_STOPS = newDir === "IDA" ? VALID_IDA : VALID_VUELTA;
     state.userTouchedStartStop = false;
     populateStopsDropdowns();
     updateDepartureSchedule();
     updateSetupSummary();
   });
 
-  document.getElementById("selectStartStop").addEventListener("change", (e) => {
+  document.getElementById("selectStartStop")?.addEventListener("change", (e) => {
     state.userTouchedStartStop = true;
     state.startStopId = e.target.value;
     updateDepartureSchedule();
     updateSetupSummary();
   });
 
-  document.getElementById("selectEndStop").addEventListener("change", (e) => {
+  document.getElementById("selectEndStop")?.addEventListener("change", (e) => {
     state.endStopId = e.target.value;
     updateSetupSummary();
   });
 
-  document.getElementById("activeChangeEndStop").addEventListener("change", (e) => {
+  document.getElementById("activeChangeEndStop")?.addEventListener("change", (e) => {
     state.endStopId = e.target.value;
     state.alert2StopsTriggered = false;
     state.alert1StopTriggered = false;
@@ -479,43 +515,45 @@ function initUI() {
 
   populateStopsDropdowns();
 
-  document.getElementById("btnStartTrip").addEventListener("click", () => {
+  document.getElementById("btnStartTrip")?.addEventListener("click", () => {
     requestSystemPermissions();
     addRecentDestination(state.endStopId);
     startTrip();
   });
 
-  document.getElementById("btnCancelTrip").addEventListener("click", cancelTrip);
-  document.getElementById("btnFinishTrip").addEventListener("click", finishTrip);
-  document.getElementById("btnSaveFavorite").addEventListener("click", saveFavoriteRoute);
+  document.getElementById("btnCancelTrip")?.addEventListener("click", cancelTrip);
+  document.getElementById("btnFinishTrip")?.addEventListener("click", finishTrip);
+  document.getElementById("btnSaveFavorite")?.addEventListener("click", saveFavoriteRoute);
 
-  document.getElementById("btnClearRecentDestinations").addEventListener("click", () => {
+  document.getElementById("btnClearRecentDestinations")?.addEventListener("click", () => {
     state.recentDestinations = [];
     localStorage.setItem("recentDestinations", JSON.stringify([]));
     renderRecentDestinations();
   });
 
-  document.getElementById("btnClearFavorites").addEventListener("click", () => {
+  document.getElementById("btnClearFavorites")?.addEventListener("click", () => {
     state.favorites = [];
     localStorage.setItem("favorites", JSON.stringify([]));
     renderFavorites();
   });
 
-  document.getElementById("btnClearHistory").addEventListener("click", () => {
+  document.getElementById("btnClearHistory")?.addEventListener("click", () => {
     state.tripHistory = [];
     localStorage.setItem("tripHistory", JSON.stringify([]));
     renderTripHistory();
   });
 
-  document.getElementById("btnToggleTelemetry").addEventListener("click", () => {
+  document.getElementById("btnToggleTelemetry")?.addEventListener("click", () => {
     const drawer = document.getElementById("telemetryDrawer");
     const btn = document.getElementById("btnToggleTelemetry");
+    if (!drawer || !btn) return;
     const isHidden = drawer.classList.toggle("hidden");
     btn.innerText = isHidden ? t("details") : t("hide");
   });
 
-  document.getElementById("sheetTopBar").addEventListener("click", () => {
+  document.getElementById("sheetTopBar")?.addEventListener("click", () => {
     const sheet = document.getElementById("tripBottomSheet");
+    if (!sheet) return;
     if (sheet.classList.contains("minimized")) {
       expandSheetAndRecenter();
     } else {
@@ -523,38 +561,41 @@ function initUI() {
     }
   });
 
-  document.getElementById("btnRecenterMap").addEventListener("click", expandSheetAndRecenter);
+  document.getElementById("btnRecenterMap")?.addEventListener("click", expandSheetAndRecenter);
 
-  document.getElementById("compassContainer").addEventListener("click", openPedestrianModal);
-  document.getElementById("btnClosePedestrianModal").addEventListener("click", () => {
-    document.getElementById("pedestrianModal").classList.remove("active");
-  });
-
-  document.getElementById("btnHowItWorks").addEventListener("click", () => {
-    document.getElementById("howItWorksModal").classList.add("active");
-  });
-  document.getElementById("btnCloseHowItWorks").addEventListener("click", () => {
-    document.getElementById("howItWorksModal").classList.remove("active");
+  document.getElementById("compassContainer")?.addEventListener("click", openPedestrianModal);
+  document.getElementById("btnClosePedestrianModal")?.addEventListener("click", () => {
+    document.getElementById("pedestrianModal")?.classList.remove("active");
   });
 
-  document.getElementById("btnFAQ").addEventListener("click", () => {
-    document.getElementById("faqModal").classList.add("active");
+  document.getElementById("btnHowItWorks")?.addEventListener("click", () => {
+    document.getElementById("howItWorksModal")?.classList.add("active");
   });
-  document.getElementById("btnCloseFAQ").addEventListener("click", () => {
-    document.getElementById("faqModal").classList.remove("active");
+  document.getElementById("btnCloseHowItWorks")?.addEventListener("click", () => {
+    document.getElementById("howItWorksModal")?.classList.remove("active");
   });
 
-  setInterval(updateClockAndETA, 1000);
+  document.getElementById("btnFAQ")?.addEventListener("click", () => {
+    document.getElementById("faqModal")?.classList.add("active");
+  });
+  document.getElementById("btnCloseFAQ")?.addEventListener("click", () => {
+    document.getElementById("faqModal")?.classList.remove("active");
+  });
+
+  setInterval(() => {
+    try { updateClockAndETA(); } catch (e) {}
+  }, 1000);
   initPassiveGPS();
 }
 
 function initFullInteractiveMap() {
+  if (typeof L === "undefined") return;
   if (fullMap) {
     setTimeout(() => fullMap.invalidateSize(), 150);
     return;
   }
 
-  const startObj = ROUTE_STOPS[state.currentBaseIndex] || ROUTE_STOPS[0];
+  const startObj = ROUTE_STOPS[state.currentBaseIndex] || ROUTE_STOPS[0] || { lat: -33.3605, lng: -71.6649 };
   fullMap = L.map('fullMap', {
     zoomControl: false,
     attributionControl: false
@@ -596,7 +637,7 @@ function updateBusMarkerSignalVisual() {
     activeTxt.innerText = sig.label;
   }
 
-  if (busMarker) {
+  if (busMarker && typeof L !== "undefined") {
     const newIcon = L.divIcon({
       html: createBusPinSvg(sig.color),
       className: '',
@@ -607,9 +648,8 @@ function updateBusMarkerSignalVisual() {
   }
 }
 
-// Incluye el tramo desde la parada anterior para que la línea verde nazca siempre justo debajo del bus
 async function buildStaticStreetRoute() {
-  if (!fullMap || !stopsLayerGroup) return;
+  if (!fullMap || !stopsLayerGroup || typeof L === "undefined") return;
 
   const endIdx = ROUTE_STOPS.findIndex(s => s.id === state.endStopId);
   const finalIdx = endIdx >= state.currentBaseIndex ? endIdx : ROUTE_STOPS.length - 1;
@@ -650,7 +690,7 @@ async function buildStaticStreetRoute() {
 }
 
 function renderStopMarkersOnMap() {
-  if (!fullMap || !stopsLayerGroup) return;
+  if (!fullMap || !stopsLayerGroup || typeof L === "undefined") return;
   stopsLayerGroup.clearLayers();
 
   const endIndex = ROUTE_STOPS.findIndex(s => s.id === state.endStopId);
@@ -693,7 +733,7 @@ function renderStopMarkersOnMap() {
 }
 
 function focusMapOnBusAndNextStop() {
-  if (!fullMap || !state.autoFollowMap) return;
+  if (!fullMap || !state.autoFollowMap || typeof L === "undefined") return;
   const targetStop = ROUTE_STOPS[state.currentBaseIndex];
   const busLat = state.snappedLat || state.lastLat;
   const busLng = state.snappedLng || state.lastLng;
@@ -730,6 +770,8 @@ function updateHeaderGreeting(nearestStop) {
 function populateStopsDropdowns() {
   const selectStart = document.getElementById("selectStartStop");
   const selectEnd = document.getElementById("selectEndStop");
+  if (!selectStart || !selectEnd || ROUTE_STOPS.length === 0) return;
+
   selectStart.innerHTML = "";
   selectEnd.innerHTML = "";
 
@@ -748,6 +790,7 @@ function populateStopsDropdowns() {
 
 function populateActiveChangeEndDropdown() {
   const select = document.getElementById("activeChangeEndStop");
+  if (!select) return;
   select.innerHTML = "";
   const remaining = ROUTE_STOPS.slice(state.currentBaseIndex);
   remaining.forEach(s => { select.appendChild(new Option(s.name, s.id)); });
@@ -766,9 +809,13 @@ function updateSetupSummary() {
   const etaInfo = calculateEta(startObj, endObj, state.direction, null);
 
   const arrivalTime = new Date(new Date().getTime() + etaInfo.minutes * 60000);
-  document.getElementById("setupTripEta").innerText = `${arrivalTime.toLocaleTimeString('es-CL', { hour: '2-digit', minute: '2-digit' })}`;
-  document.getElementById("setupTripStops").innerText = `${stopsCount}`;
-  document.getElementById("setupTripDist").innerText = `${formatDistanceValue(kmDist)}`;
+  const elEta = document.getElementById("setupTripEta");
+  const elStops = document.getElementById("setupTripStops");
+  const elDist = document.getElementById("setupTripDist");
+
+  if (elEta) elEta.innerText = `${arrivalTime.toLocaleTimeString('es-CL', { hour: '2-digit', minute: '2-digit' })}`;
+  if (elStops) elStops.innerText = `${stopsCount}`;
+  if (elDist) elDist.innerText = `${formatDistanceValue(kmDist)}`;
 }
 
 function addRecentDestination(stopId) {
@@ -800,10 +847,12 @@ function renderRecentDestinations() {
     chip.innerText = `🎯 ${dest.name}`;
     chip.addEventListener("click", () => {
       state.direction = dest.direction;
-      document.getElementById("selectDirection").value = dest.direction;
-      ROUTE_STOPS = dest.direction === 'IDA' ? STOPS_IDA : STOPS_VUELTA;
+      const dirEl = document.getElementById("selectDirection");
+      if (dirEl) dirEl.value = dest.direction;
+      ROUTE_STOPS = dest.direction === 'IDA' ? VALID_IDA : VALID_VUELTA;
       populateStopsDropdowns();
-      document.getElementById("selectEndStop").value = dest.id;
+      const endEl = document.getElementById("selectEndStop");
+      if (endEl) endEl.value = dest.id;
       state.endStopId = dest.id;
       updateSetupSummary();
       switchTab("tabInicio");
@@ -813,7 +862,8 @@ function renderRecentDestinations() {
 }
 
 function saveFavoriteRoute() {
-  const favName = document.getElementById("favNameInput").value.trim() || "Ruta Frecuente";
+  const favInput = document.getElementById("favNameInput");
+  const favName = (favInput ? favInput.value.trim() : "") || "Ruta Frecuente";
   state.favorites.push({
     id: Date.now(),
     name: favName,
@@ -822,7 +872,7 @@ function saveFavoriteRoute() {
     endStopId: state.endStopId
   });
   localStorage.setItem("favorites", JSON.stringify(state.favorites));
-  document.getElementById("favNameInput").value = "";
+  if (favInput) favInput.value = "";
   renderFavorites();
 }
 
@@ -846,13 +896,16 @@ function renderFavorites() {
     `;
     item.querySelector("button").addEventListener("click", () => {
       state.direction = fav.direction;
-      document.getElementById("selectDirection").value = fav.direction;
-      ROUTE_STOPS = fav.direction === 'IDA' ? STOPS_IDA : STOPS_VUELTA;
+      const dirEl = document.getElementById("selectDirection");
+      if (dirEl) dirEl.value = fav.direction;
+      ROUTE_STOPS = fav.direction === 'IDA' ? VALID_IDA : VALID_VUELTA;
       populateStopsDropdowns();
-      document.getElementById("selectStartStop").value = fav.startStopId;
+      const startEl = document.getElementById("selectStartStop");
+      const endEl = document.getElementById("selectEndStop");
+      if (startEl) startEl.value = fav.startStopId;
       state.startStopId = fav.startStopId;
       state.userTouchedStartStop = true;
-      document.getElementById("selectEndStop").value = fav.endStopId;
+      if (endEl) endEl.value = fav.endStopId;
       state.endStopId = fav.endStopId;
       updateDepartureSchedule();
       updateSetupSummary();
@@ -863,9 +916,9 @@ function renderFavorites() {
 }
 
 function recordCompletedTrip(endStopObj) {
-  const startObj = state.originStopObj || ROUTE_STOPS.find(s => s.id === state.startStopId) || ROUTE_STOPS[0];
-  const endObj = endStopObj || ROUTE_STOPS.find(s => s.id === state.endStopId) || ROUTE_STOPS[ROUTE_STOPS.length - 1];
-  const startDt = state.tripStartTime ? new Date(state.tripStartTime) : new Date();
+  const startObj = state.originStopObj || ROUTE_STOPS.find(s => s.id === state.startStopId) || ROUTE_STOPS[0] || { id: "", name: "Origen" };
+  const endObj = endStopObj || ROUTE_STOPS.find(s => s.id === state.endStopId) || ROUTE_STOPS[ROUTE_STOPS.length - 1] || { id: "", name: "Destino" };
+  const startDt = (state.tripStartTime instanceof Date && !isNaN(state.tripStartTime)) ? state.tripStartTime : new Date();
   const endDt = new Date();
   const durationFormatted = formatDurationHMS(endDt.getTime() - startDt.getTime());
 
@@ -916,13 +969,16 @@ function renderTripHistory() {
 
     card.querySelector("button").addEventListener("click", () => {
       state.direction = item.direction;
-      document.getElementById("selectDirection").value = item.direction;
-      ROUTE_STOPS = item.direction === 'IDA' ? STOPS_IDA : STOPS_VUELTA;
+      const dirEl = document.getElementById("selectDirection");
+      if (dirEl) dirEl.value = item.direction;
+      ROUTE_STOPS = item.direction === 'IDA' ? VALID_IDA : VALID_VUELTA;
       populateStopsDropdowns();
-      document.getElementById("selectStartStop").value = item.startStopId;
+      const startEl = document.getElementById("selectStartStop");
+      const endEl = document.getElementById("selectEndStop");
+      if (startEl) startEl.value = item.startStopId;
       state.startStopId = item.startStopId;
       state.userTouchedStartStop = true;
-      document.getElementById("selectEndStop").value = item.endStopId;
+      if (endEl) endEl.value = item.endStopId;
       state.endStopId = item.endStopId;
       updateDepartureSchedule();
       updateSetupSummary();
@@ -934,58 +990,111 @@ function renderTripHistory() {
 }
 
 function saveActiveStateToStorage() {
-  if (state.isTripActive) {
-    localStorage.setItem("activeTripState", JSON.stringify({
-      ...state,
-      tripStartTime: state.tripStartTime ? state.tripStartTime.toISOString() : null
-    }));
-  } else {
+  try {
+    if (state.isTripActive) {
+      const validDate = (state.tripStartTime instanceof Date && !isNaN(state.tripStartTime))
+        ? state.tripStartTime
+        : new Date();
+      localStorage.setItem("activeTripState", JSON.stringify({
+        direction: state.direction,
+        startStopId: state.startStopId,
+        endStopId: state.endStopId,
+        originStopObj: state.originStopObj,
+        isTripActive: true,
+        currentBaseIndex: state.currentBaseIndex,
+        atStop: state.atStop,
+        tripStartTime: validDate.toISOString(),
+        alert2StopsTriggered: state.alert2StopsTriggered,
+        alert1StopTriggered: state.alert1StopTriggered,
+        alertArrivedTriggered: state.alertArrivedTriggered
+      }));
+    } else {
+      localStorage.removeItem("activeTripState");
+    }
+  } catch (e) {
     localStorage.removeItem("activeTripState");
   }
 }
 
-function restoreSessionIfExists() {
+// Recuperación blindada: si el estado guardado está corrupto o incompleto, lo limpia y abre en Inicio
+function restoreSessionSafely() {
   const saved = localStorage.getItem("activeTripState");
-  if (saved) {
-    try {
-      const parsed = JSON.parse(saved);
-      state = { ...state, ...parsed, tripStartTime: new Date(parsed.tripStartTime) };
-      ROUTE_STOPS = state.direction === "IDA" ? STOPS_IDA : STOPS_VUELTA;
-      if (state.isTripActive) {
-        enterActiveTripMode();
-      }
-    } catch (e) {}
+  if (!saved) return;
+
+  try {
+    const parsed = JSON.parse(saved);
+    if (!parsed || parsed.isTripActive !== true || !parsed.tripStartTime) {
+      localStorage.removeItem("activeTripState");
+      return;
+    }
+
+    const parsedDate = new Date(parsed.tripStartTime);
+    const dir = parsed.direction === "VUELTA" ? "VUELTA" : "IDA";
+    const stopsList = dir === "IDA" ? VALID_IDA : VALID_VUELTA;
+    const baseIdx = Number.isInteger(parsed.currentBaseIndex) ? parsed.currentBaseIndex : 0;
+
+    if (isNaN(parsedDate.getTime()) || stopsList.length === 0 || baseIdx < 0 || baseIdx >= stopsList.length) {
+      localStorage.removeItem("activeTripState");
+      return;
+    }
+
+    // Si el viaje lleva más de 6 horas abierto, descartarlo automáticamente
+    if ((Date.now() - parsedDate.getTime()) > 6 * 3600 * 1000) {
+      localStorage.removeItem("activeTripState");
+      return;
+    }
+
+    state.direction = dir;
+    ROUTE_STOPS = stopsList;
+    state.startStopId = parsed.startStopId || stopsList[0].id;
+    state.endStopId = parsed.endStopId || stopsList[stopsList.length - 1].id;
+    state.originStopObj = parsed.originStopObj || stopsList[baseIdx];
+    state.currentBaseIndex = baseIdx;
+    state.atStop = Boolean(parsed.atStop);
+    state.tripStartTime = parsedDate;
+    state.alert2StopsTriggered = Boolean(parsed.alert2StopsTriggered);
+    state.alert1StopTriggered = Boolean(parsed.alert1StopTriggered);
+    state.alertArrivedTriggered = Boolean(parsed.alertArrivedTriggered);
+    state.isTripActive = true;
+
+    enterActiveTripMode();
+  } catch (e) {
+    localStorage.removeItem("activeTripState");
+    state.isTripActive = false;
+    exitActiveTripMode();
   }
 }
 
 function enterActiveTripMode() {
-  document.getElementById("mainShell").classList.add("hidden");
-  document.getElementById("activeTripScreen").classList.remove("hidden");
-  document.getElementById("tripBottomSheet").classList.remove("minimized");
-  document.getElementById("btnRecenterMap").classList.add("hidden-animated");
-  requestWakeLock();
-  populateActiveChangeEndDropdown();
-  initFullInteractiveMap();
-  buildStaticStreetRoute();
-  initGPS();
-  updateClockAndETA();
+  try {
+    document.getElementById("mainShell")?.classList.add("hidden");
+    document.getElementById("activeTripScreen")?.classList.remove("hidden");
+    document.getElementById("tripBottomSheet")?.classList.remove("minimized");
+    document.getElementById("btnRecenterMap")?.classList.add("hidden-animated");
+    requestWakeLock();
+    populateActiveChangeEndDropdown();
+    initFullInteractiveMap();
+    buildStaticStreetRoute();
+    initGPS();
+    updateClockAndETA();
+  } catch (e) {
+    localStorage.removeItem("activeTripState");
+    state.isTripActive = false;
+    exitActiveTripMode();
+  }
 }
 
-// Verifica geométricamente mediante producto punto si el bus ya cruzó más allá de stopIdx hacia nextStopIdx
 function hasPassedStopVectorially(lat, lng, stopIdx) {
   if (stopIdx < 0 || stopIdx >= ROUTE_STOPS.length - 1) return false;
   const currStop = ROUTE_STOPS[stopIdx];
   const nextStop = ROUTE_STOPS[stopIdx + 1];
 
   const distToCurrM = calculateDistanceKm(lat, lng, currStop.lat, currStop.lng) * 1000;
-  // Si sigue dentro de los 60m del paradero, aún NO lo ha dejado atrás
   if (distToCurrM <= 60) return false;
 
   const cosLat = Math.cos(currStop.lat * Math.PI / 180);
-  // Vector del segmento vial: currStop -> nextStop
   const vx = (nextStop.lng - currStop.lng) * cosLat;
   const vy = nextStop.lat - currStop.lat;
-  // Vector desde la parada hacia el bus: currStop -> bus
   const px = (lng - currStop.lng) * cosLat;
   const py = lat - currStop.lat;
 
@@ -993,16 +1102,13 @@ function hasPassedStopVectorially(lat, lng, stopIdx) {
   const vLenSq = vx * vx + vy * vy;
   if (vLenSq === 0) return false;
 
-  // t > 0 significa que el bus ya cruzó la línea perpendicular de currStop hacia nextStop
   const progressT = dotProduct / vLenSq;
   return progressT > 0.08 && distToCurrM > 60;
 }
 
-// Avanza el índice solo por paradas realmente superadas, sin saltar 100m antes de llegar
 function resolveProgressiveStopIndex(lat, lng, baseIdx) {
   let idx = baseIdx;
 
-  // 1) Si volviste de minimizar varios kilómetros más adelante, ubicar primero el paradero más cercano
   let closestIdx = idx;
   let minDistanceM = Infinity;
   for (let i = idx; i < ROUTE_STOPS.length; i++) {
@@ -1016,7 +1122,6 @@ function resolveProgressiveStopIndex(lat, lng, baseIdx) {
     idx = closestIdx;
   }
 
-  // 2) Avanzar al siguiente paradero ÚNICAMENTE si el bus ya cruzó vectorialmente el paradero idx
   while (idx < ROUTE_STOPS.length - 1 && hasPassedStopVectorially(lat, lng, idx)) {
     idx++;
   }
@@ -1052,6 +1157,10 @@ function syncGpsPositionToClosestStop() {
 }
 
 function updateDepartureSchedule() {
+  const statusEl = document.getElementById("setupServiceStatus");
+  const minsEl = document.getElementById("setupNextDepartureMinutes");
+  if (!statusEl || !minsEl) return;
+
   const now = new Date();
   const currentMinOfDay = now.getHours() * 60 + now.getMinutes();
   const startMinBus = state.direction === "IDA" ? (7 * 60 + 12) : (6 * 60 + 0);
@@ -1061,17 +1170,17 @@ function updateDepartureSchedule() {
 
   if (currentMinOfDay < startMinBus + offsetMinsToStop) {
     const nextPassMin = startMinBus + offsetMinsToStop;
-    document.getElementById("setupServiceStatus").innerText = `Primer bus: ${Math.floor(nextPassMin/60)}:${String(Math.round(nextPassMin%60)).padStart(2,'0')} hrs`;
-    document.getElementById("setupNextDepartureMinutes").innerText = `En ${Math.round(nextPassMin - currentMinOfDay)} min`;
+    statusEl.innerText = `Primer bus: ${Math.floor(nextPassMin/60)}:${String(Math.round(nextPassMin%60)).padStart(2,'0')} hrs`;
+    minsEl.innerText = `En ${Math.round(nextPassMin - currentMinOfDay)} min`;
   } else if (currentMinOfDay > lastMinBus + offsetMinsToStop) {
-    document.getElementById("setupServiceStatus").innerText = "Fuera de horario habitual";
-    document.getElementById("setupNextDepartureMinutes").innerText = "-- min";
+    statusEl.innerText = "Fuera de horario habitual";
+    minsEl.innerText = "-- min";
   } else {
     let nextDep = startMinBus;
     while ((nextDep + offsetMinsToStop) <= currentMinOfDay && nextDep <= lastMinBus) { nextDep += 15; }
     const nextPassMin = nextDep + offsetMinsToStop;
-    document.getElementById("setupNextDepartureMinutes").innerText = `En ${Math.max(1, Math.round(nextPassMin - currentMinOfDay))} min`;
-    document.getElementById("setupServiceStatus").innerText = `~15 min`;
+    minsEl.innerText = `En ${Math.max(1, Math.round(nextPassMin - currentMinOfDay))} min`;
+    statusEl.innerText = `~15 min`;
   }
 }
 
@@ -1086,13 +1195,17 @@ function updateCompass(userLat, userLng) {
   const startObj = ROUTE_STOPS.find(s => s.id === state.startStopId);
   if (!startObj) return;
   const distMeters = Math.round(calculateDistanceKm(userLat, userLng, startObj.lat, startObj.lng) * 1000);
-  document.getElementById("compassArrow").style.transform = `rotate(${calculateBearing(userLat, userLng, startObj.lat, startObj.lng)}deg)`;
-  document.getElementById("compassTitle").innerText = `${startObj.name}`;
-  document.getElementById("compassDesc").innerText = `${distMeters} m`;
+  const arrow = document.getElementById("compassArrow");
+  const title = document.getElementById("compassTitle");
+  const desc = document.getElementById("compassDesc");
+  if (arrow) arrow.style.transform = `rotate(${calculateBearing(userLat, userLng, startObj.lat, startObj.lng)}deg)`;
+  if (title) title.innerText = `${startObj.name}`;
+  if (desc) desc.innerText = `${distMeters} m`;
 }
 
 function openPedestrianModal() {
-  document.getElementById("pedestrianModal").classList.add("active");
+  if (typeof L === "undefined") return;
+  document.getElementById("pedestrianModal")?.classList.add("active");
   if (!pedestrianMap) {
     pedestrianMap = L.map('pedestrianMap').setView([-33.3605, -71.6649], 17);
     L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19 }).addTo(pedestrianMap);
@@ -1129,11 +1242,12 @@ function initPassiveGPS() {
           const d = calculateDistanceKm(state.lastLat, state.lastLng, s.lat, s.lng);
           if (d < minDist) { minDist = d; nearestStop = s; }
         });
-        if (minDist <= 0.25) {
+        if (minDist <= 0.25 && nearestStop) {
           updateHeaderGreeting(nearestStop);
           if (!state.userTouchedStartStop) {
             state.currentBaseIndex = ROUTE_STOPS.findIndex(s => s.id === nearestStop.id);
-            document.getElementById("selectStartStop").value = nearestStop.id;
+            const startSel = document.getElementById("selectStartStop");
+            if (startSel) startSel.value = nearestStop.id;
             state.startStopId = nearestStop.id;
             updateSetupSummary();
           }
@@ -1161,8 +1275,11 @@ function startTrip() {
   state.alert1StopTriggered = false;
   state.alertArrivedTriggered = false;
 
-  state.startStopId = document.getElementById("selectStartStop").value;
-  state.endStopId = document.getElementById("selectEndStop").value;
+  const startSel = document.getElementById("selectStartStop");
+  const endSel = document.getElementById("selectEndStop");
+  if (startSel) state.startStopId = startSel.value;
+  if (endSel) state.endStopId = endSel.value;
+
   const baseIndex = ROUTE_STOPS.findIndex(s => s.id === state.startStopId);
   state.currentBaseIndex = baseIndex !== -1 ? baseIndex : 0;
   state.originStopObj = ROUTE_STOPS[state.currentBaseIndex];
@@ -1189,16 +1306,17 @@ function initGPS() {
       updateBusMarkerSignalVisual();
 
       state.currentSpeedKmh = pos.coords.speed ? (pos.coords.speed * 3.6) : 0;
-      document.getElementById("gpsCurrentSpeed").innerText = `${formatSpeed(state.currentSpeedKmh)}`;
+      const elCurr = document.getElementById("gpsCurrentSpeed");
+      if (elCurr) elCurr.innerText = `${formatSpeed(state.currentSpeedKmh)}`;
 
       if (state.currentSpeedKmh > 0) {
         state.sumSpeedReadings += state.currentSpeedKmh;
         state.totalSpeedReadings++;
         state.avgSpeedKmh = state.sumSpeedReadings / state.totalSpeedReadings;
-        document.getElementById("gpsAvgSpeed").innerText = `${formatSpeed(state.avgSpeedKmh)}`;
+        const elAvg = document.getElementById("gpsAvgSpeed");
+        if (elAvg) elAvg.innerText = `${formatSpeed(state.avgSpeedKmh)}`;
       }
 
-      // 1) Avance vectorial fiel (sin saltar 100m antes de llegar a la parada)
       const progressiveIdx = resolveProgressiveStopIndex(state.lastLat, state.lastLng, state.currentBaseIndex);
       let stopIndexChanged = false;
       if (progressiveIdx > state.currentBaseIndex) {
@@ -1210,7 +1328,6 @@ function initGPS() {
         buildStaticStreetRoute();
       }
 
-      // 2) Snap-to-route sobre la polilínea vigente y recorte continuo debajo del pin
       const snapped = snapPointToPolyline(state.lastLat, state.lastLng, staticStreetCoords, 180);
       state.snappedLat = snapped.lat;
       state.snappedLng = snapped.lng;
@@ -1228,7 +1345,6 @@ function initGPS() {
       if (!targetStop) return;
       let distToTarget = Math.round(calculateDistanceKm(state.lastLat, state.lastLng, targetStop.lat, targetStop.lng) * 1000);
 
-      // 3) Geocerca puntual: muestra PARADA ACTUAL al llegar (<=45m) y avanza al salir (>65m)
       if (state.atStop) {
         if (distToTarget > 65) {
           state.atStop = false;
@@ -1253,56 +1369,58 @@ function initGPS() {
       const dynamicLabel = document.getElementById("stopDynamicLabel");
       const distanceContainer = document.getElementById("activeNextStopDistance");
       const statusCard = document.getElementById("stopStatusCard");
-      document.getElementById("activeNextStopName").innerText = targetStop.name;
-      document.getElementById("miniStopPreview").innerText = `${state.atStop ? '🛑' : '➡'} ${targetStop.name}`;
+      const nextStopNameEl = document.getElementById("activeNextStopName");
+      const miniStopEl = document.getElementById("miniStopPreview");
 
-      if (state.atStop) {
-        dynamicLabel.innerText = t("currentStopTag");
-        dynamicLabel.style.color = "#35B779";
-        statusCard.style.borderLeftColor = "#35B779";
-        distanceContainer.innerText = t("atStopText");
-      } else if (distToTarget <= 150) {
-        dynamicLabel.innerText = t("approachingStopTag");
-        dynamicLabel.style.color = "#F5A623";
-        statusCard.style.borderLeftColor = "#F5A623";
-        distanceContainer.innerText = `${distToTarget} m`;
-      } else {
-        dynamicLabel.innerText = t("nextStopTag");
-        dynamicLabel.style.color = "#087E8B";
-        statusCard.style.borderLeftColor = "#087E8B";
-        distanceContainer.innerText = `${distToTarget} m`;
+      if (nextStopNameEl) nextStopNameEl.innerText = targetStop.name;
+      if (miniStopEl) miniStopEl.innerText = `${state.atStop ? '🛑' : '➡'} ${targetStop.name}`;
+
+      if (dynamicLabel && distanceContainer && statusCard) {
+        if (state.atStop) {
+          dynamicLabel.innerText = t("currentStopTag");
+          dynamicLabel.style.color = "#35B779";
+          statusCard.style.borderLeftColor = "#35B779";
+          distanceContainer.innerText = t("atStopText");
+        } else if (distToTarget <= 150) {
+          dynamicLabel.innerText = t("approachingStopTag");
+          dynamicLabel.style.color = "#F5A623";
+          statusCard.style.borderLeftColor = "#F5A623";
+          distanceContainer.innerText = `${distToTarget} m`;
+        } else {
+          dynamicLabel.innerText = t("nextStopTag");
+          dynamicLabel.style.color = "#087E8B";
+          statusCard.style.borderLeftColor = "#087E8B";
+          distanceContainer.innerText = `${distToTarget} m`;
+        }
       }
 
-      // 4) Conteo exacto de paradas restantes para alertas de bajada:
-      // En tránsito (!atStop): incluye la parada a la que te diriges (+1).
-      // Detenido (atStop): cuenta desde la parada actual (0 si ya llegaste).
       const endIndex = ROUTE_STOPS.findIndex(s => s.id === state.endStopId);
       const rawDiff = endIndex - state.currentBaseIndex;
       const stopsRemaining = Math.max(0, state.atStop ? rawDiff : (rawDiff + 1));
       const destStopName = ROUTE_STOPS[endIndex] ? ROUTE_STOPS[endIndex].name : "";
       const sheet = document.getElementById("tripBottomSheet");
 
-      sheet.classList.remove("alert-approaching", "alert-arrived");
+      if (sheet) sheet.classList.remove("alert-approaching", "alert-arrived");
 
       if (stopsRemaining === 0 && state.atStop) {
-        sheet.classList.add("alert-arrived");
-        dynamicLabel.innerText = t("getOffHereTag");
+        if (sheet) sheet.classList.add("alert-arrived");
+        if (dynamicLabel) dynamicLabel.innerText = t("getOffHereTag");
         if (!state.alertArrivedTriggered) {
           state.alertArrivedTriggered = true;
           playAlertBeep(880, 0.8);
           triggerSystemNotification(t("getOffHereTag"), destStopName, [500, 200, 500, 200, 500]);
         }
       } else if (stopsRemaining === 1 && !state.atStop) {
-        sheet.classList.add("alert-approaching");
-        dynamicLabel.innerText = t("prepNextTag");
+        if (sheet) sheet.classList.add("alert-approaching");
+        if (dynamicLabel) dynamicLabel.innerText = t("prepNextTag");
         if (!state.alert1StopTriggered) {
           state.alert1StopTriggered = true;
           playAlertBeep(660, 0.5);
           triggerSystemNotification(t("prepNextTag"), destStopName, [400, 150, 400]);
         }
       } else if (stopsRemaining === 2 && !state.atStop) {
-        sheet.classList.add("alert-approaching");
-        dynamicLabel.innerText = t("prep2StopsTag");
+        if (sheet) sheet.classList.add("alert-approaching");
+        if (dynamicLabel) dynamicLabel.innerText = t("prep2StopsTag");
         if (!state.alert2StopsTriggered) {
           state.alert2StopsTriggered = true;
           playAlertBeep(440, 0.3);
@@ -1341,16 +1459,23 @@ function updateClockAndETA() {
   const etaTime = new Date(new Date().getTime() + etaResult.minutes * 60000);
   const formattedEta = etaTime.toLocaleTimeString('es-CL', { hour: '2-digit', minute: '2-digit' });
 
-  document.getElementById("etaBoxTime").innerText = formattedEta;
-  document.getElementById("miniEtaPreview").innerText = formattedEta;
-  document.getElementById("topStopsLeft").innerText = stopsRemaining;
+  const elEtaBox = document.getElementById("etaBoxTime");
+  const elMiniEta = document.getElementById("miniEtaPreview");
+  const elStopsLeft = document.getElementById("topStopsLeft");
+  if (elEtaBox) elEtaBox.innerText = formattedEta;
+  if (elMiniEta) elMiniEta.innerText = formattedEta;
+  if (elStopsLeft) elStopsLeft.innerText = stopsRemaining;
 
   const unitStr = state.speedUnit === "mph" ? "mi" : "km";
-  document.getElementById("etaDistRemainingText").innerText = `${formatDistanceValue(kmLeft)} ${unitStr} ${t("remainingWord")}`;
+  const elDistRem = document.getElementById("etaDistRemainingText");
+  if (elDistRem) elDistRem.innerText = `${formatDistanceValue(kmLeft)} ${unitStr} ${t("remainingWord")}`;
 
-  document.getElementById("etaTimeLeft").innerText = etaResult.minutes >= 60
-    ? `${Math.floor(etaResult.minutes / 60)}h ${etaResult.minutes % 60}m`
-    : `${etaResult.minutes} min`;
+  const elTimeLeft = document.getElementById("etaTimeLeft");
+  if (elTimeLeft) {
+    elTimeLeft.innerText = etaResult.minutes >= 60
+      ? `${Math.floor(etaResult.minutes / 60)}h ${etaResult.minutes % 60}m`
+      : `${etaResult.minutes} min`;
+  }
 
   const badge = document.getElementById("punctualityBadge");
   if (badge) {
@@ -1367,39 +1492,50 @@ function updateClockAndETA() {
     }
   }
 
-  document.getElementById("segmentTime").innerText = `${Math.max(1, Math.round((new Date() - state.tripStartTime) / 60000))}`;
+  const elSeg = document.getElementById("segmentTime");
+  if (elSeg && state.tripStartTime) {
+    elSeg.innerText = `${Math.max(1, Math.round((new Date() - state.tripStartTime) / 60000))}`;
+  }
 }
 
 function cancelTrip() {
-  if (state.watchPositionId) navigator.geolocation.clearWatch(state.watchPositionId);
-  releaseWakeLock();
-  resetEtaSmoothing();
   state.isTripActive = false;
   saveActiveStateToStorage();
   exitActiveTripMode();
+  try {
+    if (state.watchPositionId) navigator.geolocation.clearWatch(state.watchPositionId);
+    releaseWakeLock();
+    resetEtaSmoothing();
+  } catch (e) {}
 }
 
 function finishTrip() {
   const endObj = ROUTE_STOPS[state.currentBaseIndex] || ROUTE_STOPS.find(s => s.id === state.endStopId);
-  recordCompletedTrip(endObj);
+  try { recordCompletedTrip(endObj); } catch (e) {}
 
-  const toast = document.getElementById("toastNotification");
-  document.getElementById("toastMessage").innerText = `${endObj ? endObj.name : ''}`;
-  toast.classList.add("active");
-  setTimeout(() => { toast.classList.remove("active"); }, 4000);
-
-  if (state.watchPositionId) navigator.geolocation.clearWatch(state.watchPositionId);
-  releaseWakeLock();
-  resetEtaSmoothing();
   state.isTripActive = false;
   saveActiveStateToStorage();
   exitActiveTripMode();
+
+  const toast = document.getElementById("toastNotification");
+  const toastMsg = document.getElementById("toastMessage");
+  if (toast && toastMsg) {
+    toastMsg.innerText = `${endObj ? endObj.name : ''}`;
+    toast.classList.add("active");
+    setTimeout(() => { toast.classList.remove("active"); }, 4000);
+  }
+
+  try {
+    if (state.watchPositionId) navigator.geolocation.clearWatch(state.watchPositionId);
+    releaseWakeLock();
+    resetEtaSmoothing();
+  } catch (e) {}
 }
 
 function exitActiveTripMode() {
   state.userTouchedStartStop = false;
-  document.getElementById("activeTripScreen").classList.add("hidden");
-  document.getElementById("mainShell").classList.remove("hidden");
+  document.getElementById("activeTripScreen")?.classList.add("hidden");
+  document.getElementById("mainShell")?.classList.remove("hidden");
   switchTab("tabInicio");
   updateHeaderGreeting(null);
   updateSetupSummary();
